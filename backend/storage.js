@@ -91,9 +91,24 @@ async function initDB() {
   `);
   dirty = true;
 
+  db.run(`
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      action TEXT NOT NULL,
+      entity_type TEXT NOT NULL,
+      entity_id INTEGER,
+      details TEXT,
+      operator TEXT DEFAULT 'system',
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  dirty = true;
+
   try {
     db.exec('CREATE INDEX IF NOT EXISTS idx_results_service_time ON check_results(service_id, timestamp)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_maintenance_time ON maintenance_windows(start_time, end_time)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_logs(entity_type, entity_id)');
     dirty = true;
   } catch (e) {}
 
@@ -147,9 +162,25 @@ function queryOne(sql, params = []) {
   return rows.length ? rows[0] : undefined;
 }
 
+function generateUniqueName(sourceName, excludeId = null) {
+  const baseName = `${sourceName} - 副本`;
+  const existing = query('SELECT name FROM services WHERE name LIKE ?', [`${sourceName}%`]);
+  const names = new Set(existing.map(e => e.name));
+  if (!names.has(baseName)) return baseName;
+
+  let counter = 2;
+  while (true) {
+    const candidate = `${sourceName} - 副本${counter}`;
+    if (!names.has(candidate)) return candidate;
+    counter++;
+  }
+}
+
 const services = {
   getAll: async () => query('SELECT * FROM services ORDER BY name'),
   getById: async (id) => queryOne('SELECT * FROM services WHERE id = ?', [id]),
+  getByName: async (name) => queryOne('SELECT * FROM services WHERE name = ?', [name]),
+  generateUniqueName: async (baseName, excludeId = null) => generateUniqueName(baseName, excludeId),
   create: async (data) => {
     const payload = {
       method: 'GET',
@@ -167,6 +198,48 @@ const services = {
     );
     saveDB();
     return queryOne('SELECT * FROM services WHERE id = ?', [res.lastID]);
+  },
+  clone: async (id, options = {}) => {
+    const source = await queryOne('SELECT * FROM services WHERE id = ?', [id]);
+    if (!source) return null;
+
+    const newName = options.name || generateUniqueName(source.name, id);
+
+    const payload = {
+      name: newName,
+      type: options.type || source.type,
+      target: options.target || source.target,
+      port: options.port !== undefined ? options.port : source.port,
+      method: options.method || source.method,
+      expectedStatus: options.expectedStatus !== undefined ? options.expectedStatus : source.expectedStatus,
+      interval_seconds: options.interval_seconds !== undefined ? options.interval_seconds : source.interval_seconds,
+      timeout_ms: options.timeout_ms !== undefined ? options.timeout_ms : source.timeout_ms,
+      enabled: options.enabled !== undefined ? options.enabled : 0
+    };
+
+    const res = run(
+      `INSERT INTO services (name, type, target, port, method, expectedStatus, interval_seconds, timeout_ms, enabled)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [payload.name, payload.type, payload.target, payload.port, payload.method, payload.expectedStatus, payload.interval_seconds, payload.timeout_ms, payload.enabled]
+    );
+    saveDB();
+
+    const cloned = queryOne('SELECT * FROM services WHERE id = ?', [res.lastID]);
+    await auditLogs.create('clone', 'service', cloned.id, JSON.stringify({
+      sourceId: source.id,
+      sourceName: source.name,
+      newName: cloned.name
+    }), options.operator || 'system');
+
+    return cloned;
+  },
+  cloneBatch: async (ids, options = {}) => {
+    const results = [];
+    for (const id of ids) {
+      const cloned = await services.clone(id, options);
+      if (cloned) results.push(cloned);
+    }
+    return results;
   },
   update: async (id, data) => {
     const keys = Object.keys(data);
@@ -239,6 +312,24 @@ const maintenance = {
   }
 };
 
+const auditLogs = {
+  create: async (action, entityType, entityId, details, operator = 'system') => {
+    const res = run(
+      `INSERT INTO audit_logs (action, entity_type, entity_id, details, operator)
+       VALUES (?, ?, ?, ?, ?)`,
+      [action, entityType, entityId, details || null, operator]
+    );
+    saveDB();
+    return queryOne('SELECT * FROM audit_logs WHERE id = ?', [res.lastID]);
+  },
+  getAll: async (limit = 100, offset = 0) =>
+    query('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ? OFFSET ?', [limit, offset]),
+  getByEntity: async (entityType, entityId, limit = 100) =>
+    query('SELECT * FROM audit_logs WHERE entity_type = ? AND entity_id = ? ORDER BY created_at DESC LIMIT ?', [entityType, entityId, limit]),
+  getByAction: async (action, limit = 100) =>
+    query('SELECT * FROM audit_logs WHERE action = ? ORDER BY created_at DESC LIMIT ?', [action, limit])
+};
+
 process.on('beforeExit', saveDB);
 process.on('SIGINT', () => { saveDB(); process.exit(0); });
 process.on('SIGTERM', () => { saveDB(); process.exit(0); });
@@ -248,5 +339,6 @@ module.exports = {
   cleanupOldData,
   services,
   checkResults,
-  maintenance
+  maintenance,
+  auditLogs
 };

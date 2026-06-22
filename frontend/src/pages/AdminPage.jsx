@@ -13,7 +13,7 @@ function ToastProvider() {
   return null
 }
 
-function ServiceForm({ initial, services, onSubmit, onCancel }) {
+function ServiceForm({ initial, services, onSubmit, onCancel, autoFocusName = false, mode = 'create' }) {
   const [form, setForm] = useState({
     name: initial?.name || '',
     type: initial?.type || 'http',
@@ -26,6 +26,14 @@ function ServiceForm({ initial, services, onSubmit, onCancel }) {
     enabled: initial?.enabled !== undefined ? initial.enabled : 1
   })
   const [errors, setErrors] = useState({})
+  const nameInputRef = React.useRef(null)
+
+  React.useEffect(() => {
+    if (autoFocusName && nameInputRef.current) {
+      nameInputRef.current.focus()
+      nameInputRef.current.select()
+    }
+  }, [autoFocusName])
 
   const set = (k, v) => {
     setForm(f => ({ ...f, [k]: v }))
@@ -62,7 +70,27 @@ function ServiceForm({ initial, services, onSubmit, onCancel }) {
     <form onSubmit={submit}>
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
         <FormField label="服务名称" error={errors.name}>
-          <TextInput value={form.name} onChange={v => set('name', v)} placeholder="如: 内部API网关" />
+          <input
+            ref={nameInputRef}
+            type="text"
+            value={form.name ?? ''}
+            onChange={e => set('name', e.target.value)}
+            placeholder="如: 内部API网关"
+            style={{
+              width: '100%', padding: '10px 12px', borderRadius: 8,
+              border: '1px solid #d1d5db', fontSize: 14, outline: 'none',
+              transition: 'border-color 0.15s, box-shadow 0.15s',
+              background: '#fff', color: '#1f2937',
+            }}
+            onFocus={e => {
+              e.target.style.borderColor = '#6366f1'
+              e.target.style.boxShadow = '0 0 0 3px rgba(99,102,241,0.15)'
+            }}
+            onBlur={e => {
+              e.target.style.borderColor = '#d1d5db'
+              e.target.style.boxShadow = 'none'
+            }}
+          />
         </FormField>
         <FormField label="检测类型">
           <SelectInput
@@ -148,7 +176,7 @@ function ServiceForm({ initial, services, onSubmit, onCancel }) {
       <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 10 }}>
         <Button onClick={onCancel}>取消</Button>
         <Button variant="primary" type="submit">
-          {initial ? '保存修改' : '添加服务'}
+          {mode === 'edit' ? '保存修改' : mode === 'clone' ? '克隆服务' : '添加服务'}
         </Button>
       </div>
     </form>
@@ -291,6 +319,7 @@ export default function AdminPage() {
   const [showServiceForm, setShowServiceForm] = useState(null)
   const [showMaintForm, setShowMaintForm] = useState(null)
   const [openMaintenanceMenu, setOpenMaintenanceMenu] = useState(null)
+  const [selectedIds, setSelectedIds] = useState(new Set())
   const { get, post, put, del } = useApi('/api')
   const { toast, show: showToast } = useToast()
 
@@ -313,6 +342,71 @@ export default function AdminPage() {
       showToast('服务已更新')
     } catch (e) {
       showToast(e.message || '更新失败', 'error')
+    }
+  }
+
+  const handleCloneService = async (data) => {
+    try {
+      const sourceId = showServiceForm?.sourceId
+      const result = await post(`/services/${sourceId}/clone`, data)
+      await fetchServices()
+      setShowServiceForm(null)
+      showToast(`服务「${result.name}」克隆成功`)
+    } catch (e) {
+      showToast(e.message || '克隆失败', 'error')
+    }
+  }
+
+  const handleBatchClone = async () => {
+    if (selectedIds.size === 0) {
+      showToast('请先选择要克隆的服务', 'error')
+      return
+    }
+    if (!window.confirm(`确定克隆选中的 ${selectedIds.size} 个服务？`)) return
+    try {
+      const result = await post('/services/clone-batch', { ids: [...selectedIds] })
+      await fetchServices()
+      setSelectedIds(new Set())
+      showToast(`成功克隆 ${result.count} 个服务`)
+    } catch (e) {
+      showToast(e.message || '批量克隆失败', 'error')
+    }
+  }
+
+  const openCloneForm = async (svc) => {
+    try {
+      const preview = await get(`/services/${svc.id}/clone-preview`)
+      const cloneData = {
+        ...svc,
+        name: preview.suggestedName
+      }
+      setShowServiceForm({
+        mode: 'clone',
+        data: cloneData,
+        sourceId: svc.id
+      })
+    } catch (e) {
+      showToast(e.message || '获取克隆预览失败', 'error')
+    }
+  }
+
+  const toggleSelect = (id) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) {
+        next.delete(id)
+      } else {
+        next.add(id)
+      }
+      return next
+    })
+  }
+
+  const toggleSelectAll = () => {
+    if (selectedIds.size === services.length) {
+      setSelectedIds(new Set())
+    } else {
+      setSelectedIds(new Set(services.map(s => s.id)))
     }
   }
 
@@ -484,19 +578,57 @@ export default function AdminPage() {
               hint="点击右上角「添加监控服务」按钮开始配置"
             />
           )}
+          {services.length > 0 && (
+            <div style={{
+              display: 'flex', alignItems: 'center', gap: 12,
+              marginBottom: 12, padding: '10px 14px',
+              background: '#f9fafb', borderRadius: 10,
+              border: '1px solid #e5e7eb'
+            }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={selectedIds.size === services.length && services.length > 0}
+                  onChange={toggleSelectAll}
+                  style={{ width: 16, height: 16, cursor: 'pointer' }}
+                />
+                <span style={{ fontSize: 13, color: '#4b5563', fontWeight: 500 }}>
+                  全选 ({selectedIds.size}/{services.length})
+                </span>
+              </label>
+              <div style={{ flex: 1 }} />
+              <Button
+                size="sm"
+                icon="⧉"
+                disabled={selectedIds.size === 0}
+                onClick={handleBatchClone}
+              >
+                批量克隆
+              </Button>
+            </div>
+          )}
           <div style={{ display: 'grid', gap: 12 }}>
             {services.map(svc => {
               const dotColor = statusColor[svc.summary?.status] || '#9ca3af'
+              const isSelected = selectedIds.has(svc.id)
               return (
                 <div
                   key={svc.id}
                   style={{
                     background: '#fff', borderRadius: 12, padding: 18,
-                    border: '1px solid #e5e7eb', display: 'grid',
-                    gridTemplateColumns: 'auto 1fr auto', gap: 16,
-                    alignItems: 'center'
+                    border: isSelected ? '2px solid #6366f1' : '1px solid #e5e7eb',
+                    display: 'grid',
+                    gridTemplateColumns: 'auto auto 1fr auto', gap: 14,
+                    alignItems: 'center',
+                    transition: 'all 0.15s'
                   }}
                 >
+                  <input
+                    type="checkbox"
+                    checked={isSelected}
+                    onChange={() => toggleSelect(svc.id)}
+                    style={{ width: 18, height: 18, cursor: 'pointer' }}
+                  />
                   <div style={{
                     width: 46, height: 46, borderRadius: 12,
                     background: `${dotColor}15`, display: 'flex',
@@ -590,6 +722,12 @@ export default function AdminPage() {
                         </div>
                       )}
                     </div>
+                    <IconButton
+                      icon="⧉"
+                      color="purple"
+                      title="克隆"
+                      onClick={() => openCloneForm(svc)}
+                    />
                     <IconButton
                       icon="✎"
                       color="primary"
@@ -717,16 +855,27 @@ export default function AdminPage() {
 
       {showServiceForm && (
         <Modal
-          title={showServiceForm.mode === 'create' ? '添加监控服务' : '编辑服务配置'}
+          title={
+            showServiceForm.mode === 'create'
+              ? '添加监控服务'
+              : showServiceForm.mode === 'clone'
+                ? '克隆服务'
+                : '编辑服务配置'
+          }
           onClose={() => setShowServiceForm(null)}
           width={640}
         >
           <ServiceForm
             initial={showServiceForm.data}
             services={services}
-            onSubmit={showServiceForm.mode === 'create'
-              ? handleCreateService
-              : (data) => handleUpdateService(showServiceForm.data.id, data)
+            mode={showServiceForm.mode}
+            autoFocusName={showServiceForm.mode === 'clone'}
+            onSubmit={
+              showServiceForm.mode === 'create'
+                ? handleCreateService
+                : showServiceForm.mode === 'clone'
+                  ? handleCloneService
+                  : (data) => handleUpdateService(showServiceForm.data.id, data)
             }
             onCancel={() => setShowServiceForm(null)}
           />

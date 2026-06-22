@@ -115,6 +115,82 @@ router.post('/services/:id/check', async (req, res) => {
   }
 });
 
+router.post('/services/:id/clone', async (req, res) => {
+  try {
+    const id = req.params.id;
+    const source = await storage.services.getById(id);
+    if (!source) return res.status(404).json({ error: 'Service not found' });
+
+    const options = req.body || {};
+    const cloned = await storage.services.clone(id, options);
+    if (!cloned) return res.status(500).json({ error: 'Clone failed' });
+
+    if (cloned.enabled) {
+      scheduler.startServiceCheck(cloned);
+    }
+    notifier.notifyServiceUpdate(cloned.id, cloned);
+    res.status(201).json(cloned);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+router.post('/services/clone-batch', async (req, res) => {
+  try {
+    const { ids, ...options } = req.body || {};
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ error: 'ids array is required' });
+    }
+
+    const results = [];
+    for (const id of ids) {
+      const source = await storage.services.getById(id);
+      if (!source) continue;
+      const cloned = await storage.services.clone(id, options);
+      if (cloned) {
+        if (cloned.enabled) {
+          scheduler.startServiceCheck(cloned);
+        }
+        notifier.notifyServiceUpdate(cloned.id, cloned);
+        results.push(cloned);
+      }
+    }
+
+    res.status(201).json({ count: results.length, services: results });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+router.get('/services/:id/clone-preview', async (req, res) => {
+  try {
+    const id = req.params.id;
+    const source = await storage.services.getById(id);
+    if (!source) return res.status(404).json({ error: 'Service not found' });
+
+    const suggestedName = await storage.services.generateUniqueName(source.name, id);
+    res.json({
+      sourceId: source.id,
+      sourceName: source.name,
+      suggestedName,
+      config: {
+        type: source.type,
+        target: source.target,
+        port: source.port,
+        method: source.method,
+        expectedStatus: source.expectedStatus,
+        interval_seconds: source.interval_seconds,
+        timeout_ms: source.timeout_ms
+      }
+    });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 router.get('/services/:id/trend', async (req, res) => {
   try {
     const id = req.params.id;
@@ -252,6 +328,30 @@ router.get('/status/summary', async (req, res) => {
       counts: { up, down, maintenance, unknown },
       services: summaries
     });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+router.get('/audit-logs', async (req, res) => {
+  try {
+    const limit = Math.min(parseInt(req.query.limit, 10) || 100, 500);
+    const offset = parseInt(req.query.offset, 10) || 0;
+    const logs = await storage.auditLogs.getAll(limit, offset);
+    res.json({ logs, limit, offset });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+router.get('/audit-logs/services/:id', async (req, res) => {
+  try {
+    const id = req.params.id;
+    const limit = Math.min(parseInt(req.query.limit, 10) || 100, 500);
+    const logs = await storage.auditLogs.getByEntity('service', id, limit);
+    res.json({ logs, serviceId: id });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
